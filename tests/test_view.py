@@ -1726,6 +1726,24 @@ class CalendarApiTest(CalendarData):
         walk = next(s for s in self.open().calendar()["sessions"] if s["sid"] == "walk")
         self.assertEqual((walk["t1"] - walk["t0"]) / 60, 80)
 
+    def test_a_future_state_db_stamp_does_not_stretch_an_idle_chat_across_days(self):
+        """A maintenance pass that stamps ended_at on every old session must not draw a 13-day gap as one band."""
+        with tempfile.TemporaryDirectory() as home:
+            p = BreadcrumbsProvider()
+            p.initialize("old", hermes_home=home, platform="cli", agent_context="primary")
+            p.clock = lambda: local(3, 9, 0)
+            p.sync_turn("an early question", "an early answer", session_id="old")
+            p.shutdown()
+            root = os.path.join(home, "breadcrumbs")
+            state_db(os.path.join(home, "state.db"),
+                     [{"id": "old", "parent": None, "how": "cli", "t0": local(3, 9, 0),
+                       "t1": local(16, 9, 0), "last": None}], [])
+            v = view.View(root)
+            self.addCleanup(v.close)
+            got = v.calendar()["sessions"][0]
+            # Its own index says the chat ran at 09:00 on the 3rd: a 13-day stamped end is not activity.
+            self.assertEqual((got["t0"], got["t1"]), (local(3, 9, 0), local(3, 9, 0)))
+
     def test_a_chat_that_state_db_lacks_takes_the_time_of_its_first_and_last_turn(self):
         self.p.clock = lambda: local(6, 8, 0)
         self.p.sync_turn("an early question", "an early reply", session_id="solo")
