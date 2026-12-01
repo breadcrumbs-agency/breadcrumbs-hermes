@@ -1669,7 +1669,7 @@ class MeasuresSortTest(unittest.TestCase):
         self.assertIn("meaInfo();", self.mine.split("function meaSortSet(")[1].split("\n}\n")[0], "a click on the name refreshes the line")
 
     def test_the_address_follows_the_sort_with_no_new_entry_in_the_history_and_nothing_else_is_stored(self):
-        self.assertEqual(self.page.count("history.replaceState("), 1)
+        self.assertEqual(self.page.count("history.replaceState("), 2, "the sort and the scope: each keeps its own part of the address")
         self.assertNotIn("pushState", self.page)
         self.assertNotIn("localStorage.setItem(\"breadcrumbs.sort", self.page)
         url = self.mine.split("function meaSortUrl(")[1].split("\n}\n")[0]
@@ -1829,30 +1829,39 @@ class CalendarApiTest(CalendarData):
 
 # The part of view.html between "@cal-plan begin" and "@cal-plan end" reads no page state, so node can run it (no browser).
 CAL_JS = r"""
-const vm = require('vm'), job = JSON.parse(require('fs').readFileSync(0, 'utf8')), ctx = vm.createContext({});
-vm.runInContext(job.src + '\nglobalThis.cal = {calPlan, calApply, CALGEO};', ctx);
-const out = {plan: ctx.cal.calPlan(job.items, job.opts || {})};
-if (job.roots) { out.roots = job.roots.map(k => ({key: k})); ctx.cal.calApply(out.plan, out.roots); }
+const vm = require('vm'), job = JSON.parse(require('fs').readFileSync(0, 'utf8')), ctx = vm.createContext({Date, Math, Number, String, isFinite, Map});
+vm.runInContext(job.src + '\nglobalThis.cal = {calPlan, calApply, CALGEO, scWin, scStep, scGran, scRange, scName, scText, scParse, scTicks, scHas, scAlign, scLive};', ctx);
+const c = ctx.cal, out = {};
+if (job.call) out.value = c[job.call.fn](...job.call.args.map(a => a && a.__fn ? c[a.__fn] : a));
+else { out.plan = c.calPlan(job.items, job.opts || {}); if (job.roots) { out.roots = job.roots.map(k => ({key: k})); c.calApply(out.plan, out.roots); } }
 process.stdout.write(JSON.stringify(out));
 """
 
 
-def cal_plan(items, roots=None, opts=None, tz=None):
-    """calPlan (and calApply, with roots) of breadcrumbs/view.html run in node. -> {plan, roots}. tz: the zone of the run (TZ)."""
+def cal_js(job, tz=None):
     with open(view.PAGE, encoding="utf-8") as f:
-        src = f.read().split("// @cal-plan begin")[1].split("// @cal-plan end")[0]
+        job["src"] = f.read().split("// @cal-plan begin")[1].split("// @cal-plan end")[0]
     env = dict(os.environ, **({"TZ": tz} if tz else {}))
-    r = subprocess.run(["node", "-e", CAL_JS], input=json.dumps({"src": src, "items": items, "roots": roots, "opts": opts}),
-                       capture_output=True, text=True, timeout=60, env=env)
+    r = subprocess.run(["node", "-e", CAL_JS], input=json.dumps(job), capture_output=True, text=True, timeout=60, env=env)
     if r.returncode:
         raise AssertionError(r.stderr)
     return json.loads(r.stdout)
 
 
+def cal_plan(items, roots=None, opts=None, tz=None):
+    """calPlan (and calApply, with roots) of breadcrumbs/view.html run in node. -> {plan, roots}. tz: the zone of the run (TZ)."""
+    return cal_js({"items": items, "roots": roots, "opts": opts}, tz)
+
+
+def scope_js(fn, *args, tz="America/Chicago"):
+    """One function of the scope part of view.html (sc*), run in node in a fixed zone; -> its value."""
+    return cal_js({"call": {"fn": fn, "args": list(args)}}, tz)["value"]
+
+
 @unittest.skipUnless(shutil.which("node"), "node is not installed")
 class CalendarLayoutTest(CalendarData):
-    """The calendar layout (a day planner) of the map. The fixture is CAL_DAYS: three days, an overlap, a chat over midnight, a
-    chat with no end and a family. Every expected number is made here from the times of CAL_DAYS, with Python's clock and view._midnight."""
+    """The calendar layout (a continuous day planner) of the map. The fixture is CAL_DAYS: three days, an overlap, a chat over
+    midnight, a chat with no end and a family. Every expected number is made here from the times of CAL_DAYS."""
 
     def setUp(self):
         super().setUp()
@@ -1860,87 +1869,55 @@ class CalendarLayoutTest(CalendarData):
         self.items = [{"key": s["id"], "t0": s["t0"], "t1": s["t1"], "parent": next((x["id"] for x in sessions if x["sid"] == s["parent"]), None)}
                       for s in sessions]
         self.key = {sid: ref for sid, ref in self.sess.items() if sid in CAL_DAYS}
-        self.out = cal_plan(self.items, roots=[i["key"] for i in self.items])
+        self.win = (local(3), local(6))  # the three days, to the midnight after the fifth
+        self.out = cal_plan(self.items, roots=[i["key"] for i in self.items], opts={"t0": self.win[0], "t1": self.win[1]})
         self.plan = self.out["plan"]
-        self.hour = self.plan["geo"]["hour"]
-        self.pieces = {}
-        for p in self.plan["pieces"]:
-            self.pieces.setdefault(p["key"], []).append(p)
-        for ps in self.pieces.values():
-            ps.sort(key=lambda p: p["t0"])
+        self.pieces = {p["key"]: p for p in self.plan["pieces"]}
 
-    def piece(self, sid, n=0):
-        return self.pieces[self.key[sid]][n]
+    def piece(self, sid):
+        return self.pieces[self.key[sid]]
+
+    def x(self, t):
+        return (t - self.win[0]) / (self.win[1] - self.win[0]) * self.plan["w"]
+
+    def test_there_is_one_axis_and_no_block_is_cut_at_midnight(self):
+        self.assertEqual(len(self.plan["pieces"]), len(CAL_DAYS), "one block for each chat, also the one that runs over midnight")
+        bike = self.piece("bike")
+        self.assertEqual((bike["cutL"], bike["cutR"]), (False, False))
+        self.assertAlmostEqual(bike["x0"], self.x(local(3, 23, 30)), places=6)
+        self.assertAlmostEqual(bike["x1"], self.x(local(4, 1, 15)), places=6)
 
     def test_the_x_of_a_block_is_its_start_and_its_width_is_its_length(self):
         for sid, (par, how, a, b, last) in CAL_DAYS.items():
-            end = b or last
-            if sid == "bike":
-                continue  # over midnight: see below
             p = self.piece(sid)
-            self.assertEqual(len(self.pieces[self.key[sid]]), 1, sid)
-            self.assertAlmostEqual(p["x0"], (a - view._midnight(a)) / 3600 * self.hour, places=6, msg=sid)
-            if end - a >= 600:
-                self.assertAlmostEqual(p["x1"] - p["x0"], (end - a) / 3600 * self.hour, places=6, msg=sid)
-                self.assertFalse(p["short"], sid)
-        self.assertEqual(self.piece("walk")["x1"] - self.piece("walk")["x0"], self.hour * 80 / 60)  # 80 minutes, from the last activity
-        self.assertEqual(self.plan["geo"]["hour"] * 24, 2880)
+            self.assertAlmostEqual(p["x0"], self.x(a), places=6, msg=sid)
+            if not p["short"]:
+                self.assertAlmostEqual(p["x1"], self.x(b or last), places=6, msg=sid)
+        self.assertEqual((self.plan["t0"], self.plan["t1"]), self.win)
 
-    def test_a_session_shorter_than_ten_minutes_is_drawn_ten_minutes_wide(self):
-        p = self.piece("cont")  # three minutes
+    def test_a_block_that_is_too_narrow_to_hit_gets_the_least_width_and_still_starts_at_its_start(self):
+        p = self.piece("cont")  # three minutes of three days
         self.assertTrue(p["short"])
-        self.assertAlmostEqual(p["x1"] - p["x0"], 10 / 60 * self.hour, places=6)
-        self.assertAlmostEqual(p["x0"], 12.5 * self.hour, places=6)  # it still starts at its start
+        self.assertAlmostEqual(p["x1"] - p["x0"], self.plan["geo"]["minw"])
+        self.assertLessEqual(p["x1"], self.plan["w"])
 
-    def test_no_two_blocks_of_one_sub_lane_overlap_and_chats_that_overlap_take_two_lanes(self):
+    def test_no_two_blocks_of_one_lane_overlap_and_chats_that_overlap_take_two_lanes(self):
         lanes = {}
         for p in self.plan["pieces"]:
-            lanes.setdefault((p["band"], p["lane"]), []).append(p)
+            lanes.setdefault(p["lane"], []).append(p)
         for row in lanes.values():
             row.sort(key=lambda p: p["x0"])
             for left, right in zip(row, row[1:]):
                 self.assertGreaterEqual(right["x0"] - left["x1"], self.plan["geo"]["gap"])
-        a, b = self.piece("tea1"), self.piece("tea2")  # 09:00 to 10:30 and 10:00 to 11:00
-        self.assertEqual(a["band"], b["band"])
-        self.assertNotEqual(a["lane"], b["lane"])
-        self.assertLess(b["x0"], a["x1"])
-        for p in self.plan["pieces"]:  # a lane has a height, and the band holds its lanes
-            band = self.plan["bands"][p["band"]]
+        self.assertNotEqual(self.piece("tea1")["lane"], self.piece("tea2")["lane"])  # 09:00 to 10:30 and 10:00 to 11:00
+        for p in self.plan["pieces"]:
             self.assertAlmostEqual(p["y1"] - p["y0"], self.plan["geo"]["lane"])
-            self.assertTrue(band["y"] + self.plan["geo"]["head"] <= p["y0"] and p["y1"] <= band["y"] + band["h"])
-
-    def test_a_session_over_midnight_is_two_pieces_of_one_session(self):
-        first, second = self.pieces[self.key["bike"]]
-        a, b = CAL_DAYS["bike"][2], CAL_DAYS["bike"][3]
-        day, nxt = view._midnight(a), view._midnight(a, 1)
-        bands = self.plan["bands"]
-        self.assertEqual((bands[first["band"]]["day"], bands[second["band"]]["day"]), (day, nxt))
-        self.assertEqual(second["band"] + 1, first["band"], "the newest day is on top: the next day is the band above")
-        self.assertEqual((first["cutR"], first["cutL"], second["cutL"], second["cutR"]), (True, False, True, False))
-        self.assertAlmostEqual(first["x0"], 23.5 * self.hour)
-        self.assertAlmostEqual(first["x1"], bands[first["band"]]["w"])  # to 24:00
-        self.assertAlmostEqual(second["x0"], 0)  # from 00:00
-        self.assertAlmostEqual(second["x1"], 1.25 * self.hour)  # to 01:15
-        self.assertAlmostEqual((first["x1"] - first["x0"]) + (second["x1"] - second["x0"]), (b - a) / 3600 * self.hour)
-        self.assertEqual(len([p for p in self.plan["pieces"] if p["key"] == self.key["bike"]]), 2)
-
-    def test_there_is_a_band_for_each_day_newest_on_top_with_the_date_and_the_hours_of_its_clock(self):
-        days = [view._midnight(local(d)) for d in (5, 4, 3)]
-        bands = self.plan["bands"]
-        self.assertEqual([b["day"] for b in bands], days)
-        self.assertEqual([b["y"] for b in bands], sorted(b["y"] for b in bands))
-        for b in bands:
-            self.assertEqual((b["w"], b["clock"][:3], b["clock"][-1]), (2880, [0, 1, 2], 0))
-            self.assertEqual(b["end"], view._midnight(b["day"], 1))
-        self.assertEqual(self.plan["w"], 2880)
-        self.assertEqual(bands[0]["y"], 0)
-        self.assertAlmostEqual(self.plan["h"], bands[-1]["y"] + bands[-1]["h"])
+            self.assertLessEqual(p["y1"], self.plan["h"] + 1e-9)
 
     def test_a_child_sits_under_its_parent_and_each_family_line_ends_at_its_child(self):
         lead = self.piece("lead")
         self.assertEqual(self.piece("help1")["lane"], lead["lane"] + 1)
         self.assertEqual(self.piece("help2")["lane"], lead["lane"] + 2, "the first helper holds the lane under the lead while the second one runs")
-        self.assertEqual(self.piece("cont")["lane"], lead["lane"] + 1, "the continuation starts after the lead: the lane under it is free")
         lines = {l["to"]: l for l in self.plan["lines"]}
         self.assertEqual(set(lines), {self.key[s] for s in ("help1", "help2", "cont")})
         for sid in ("help1", "help2", "cont"):
@@ -1949,13 +1926,10 @@ class CalendarLayoutTest(CalendarData):
             on_top = abs(l["by"] - child["y0"]) < 1e-9 and child["x0"] <= l["bx"] <= child["x1"]
             on_left = abs(l["bx"] - child["x0"]) < 1e-9 and child["y0"] <= l["by"] <= child["y1"]
             self.assertTrue(on_top or on_left, (sid, l, child))  # the line ends on the child's block
-            on_bottom = abs(l["ay"] - lead["y1"]) < 1e-9 and lead["x0"] <= l["ax"] <= lead["x1"]
-            on_right = abs(l["ax"] - lead["x1"]) < 1e-9 and lead["y0"] <= l["ay"] <= lead["y1"]
-            self.assertTrue(on_bottom or on_right, (sid, l, lead))  # and starts on the parent's
         self.assertEqual([lines[self.key[s]]["kind"] for s in ("help1", "help2", "cont")], ["drop", "drop", "flow"])
         self.assertEqual(len(self.plan["lines"]), 3, "the other chats have no parent")
 
-    def test_the_box_of_a_session_is_its_first_block(self):
+    def test_the_box_of_a_session_is_its_block_and_a_chat_outside_the_window_has_none(self):
         roots = {r["key"]: r for r in self.out["roots"]}
         ox, oy = self.plan["ox"], self.plan["oy"]
         self.assertEqual((ox, oy), (-self.plan["w"] / 2, -self.plan["h"] / 2))
@@ -1965,27 +1939,31 @@ class CalendarLayoutTest(CalendarData):
             self.assertAlmostEqual(r["tx"] + r["tw"] / 2, ox + p["x1"])
             self.assertAlmostEqual(r["ty"] - r["th"] / 2, oy + p["y0"])
             self.assertAlmostEqual(r["ty"] + r["th"] / 2, oy + p["y1"])
-        bike = roots[self.key["bike"]]
-        self.assertEqual([(p["cutL"], p["cutR"]) for p in bike["cal"]], [(False, True), (True, False)], "its blocks, the first first")
+        day = cal_plan(self.items, roots=[i["key"] for i in self.items], opts={"t0": local(4), "t1": local(5)})
+        got = {r["key"]: r["cal"] for r in day["roots"]}
+        self.assertEqual({k for k, v in got.items() if v}, {self.key["bike"], self.key["walk"]}, "the day of the 4th: the chat that ended at 01:15 and the walk")
+        self.assertEqual(len([p for p in day["plan"]["pieces"]]), 2)
+        bike = next(p for p in day["plan"]["pieces"] if p["key"] == self.key["bike"])
+        self.assertEqual((bike["cutL"], bike["cutR"], bike["x0"]), (True, False, 0), "it began the day before: its block opens at the left edge")
 
-    def test_an_empty_day_is_a_thin_band_with_its_date_and_a_long_run_of_them_is_one_band(self):
-        items = [{"key": "a", "t0": local(1, 10), "t1": local(1, 11)}, {"key": "b", "t0": local(4, 10), "t1": local(4, 11)}]
-        plan = cal_plan(items)["plan"]
-        geo = plan["geo"]
-        one = geo["head"] + geo["lane"] + geo["gap"] + 2  # a band with one lane
-        self.assertEqual([(view._midnight(local(d)) == b["day"], b["empty"], b["h"]) for d, b in zip((4, 3, 2, 1), plan["bands"])],
-                         [(True, False, one), (True, True, geo["thin"]), (True, True, geo["thin"]), (True, False, one)])
-        far = cal_plan([{"key": "a", "t0": local(1, 10), "t1": local(1, 11)}, {"key": "b", "t0": local(22, 10), "t1": local(22, 11)}])["plan"]["bands"]
-        self.assertEqual(len(far), 3)
-        self.assertEqual((far[1]["empty"], far[1]["gap"], far[1]["h"]), (True, 20, geo["thin"]), "the 20 days between the two are one thin band")
+    def test_a_window_with_no_session_has_no_block_and_a_height_of_zero(self):
+        plan = cal_plan(self.items, opts={"t0": local(20), "t1": local(21)})["plan"]
+        self.assertEqual((plan["pieces"], plan["lines"], plan["h"]), ([], [], 0))
+
+    def test_with_no_window_the_axis_spans_the_sessions_with_a_little_room(self):
+        plan = cal_plan(self.items)["plan"]
+        self.assertLess(plan["t0"], local(3, 9))
+        self.assertGreater(plan["t1"], local(5, 12, 33))
+        self.assertEqual(len(plan["pieces"]), len(CAL_DAYS))
 
     def test_a_session_with_no_time_is_not_lost(self):
-        plan = cal_plan([{"key": "a", "t0": local(2, 10), "t1": local(2, 11)}, {"key": "b", "t0": None, "t1": None},
-                         {"key": "c", "t0": None, "t1": None}], roots=["a", "b", "c"])
-        last = plan["plan"]["bands"][-1]
-        self.assertEqual((last["undated"], last["day"]), (2, None))
-        self.assertEqual(sorted(p["key"] for p in plan["plan"]["pieces"] if p.get("undated")), ["b", "c"])
-        self.assertTrue(all("tx" in r for r in plan["roots"]))
+        out = cal_plan([{"key": "a", "t0": local(2, 10), "t1": local(2, 11)}, {"key": "b", "t0": None, "t1": None},
+                        {"key": "c", "t0": None, "t1": None}], roots=["a", "b", "c"])
+        self.assertEqual(out["plan"]["undated"], 2)
+        self.assertEqual(sorted(p["key"] for p in out["plan"]["pieces"] if p.get("undated")), ["b", "c"])
+        self.assertTrue(all("tx" in r for r in out["roots"]))
+        under = [p for p in out["plan"]["pieces"] if p.get("undated")]
+        self.assertTrue(all(p["y0"] > max(q["y1"] for q in out["plan"]["pieces"] if not q.get("undated")) for p in under), "under the lanes")
 
     def test_a_chat_with_a_parent_that_the_map_lacks_has_no_line_and_a_cycle_does_no_harm(self):
         items = [{"key": "a", "t0": local(2, 10), "t1": local(2, 11), "parent": "gone"},
@@ -1996,57 +1974,288 @@ class CalendarLayoutTest(CalendarData):
         self.assertEqual(sorted((l["from"], l["to"]) for l in plan["lines"]), [("b", "c"), ("c", "b")])
         self.assertEqual(len(plan["pieces"]), 4)
 
-    def test_a_day_of_25_hours_and_a_day_of_23_hours_keep_the_clock_of_their_hour_marks(self):
-        fall = cal_plan([{"key": "a", "t0": calendar.timegm((2026, 11, 1, 5, 30, 0)), "t1": calendar.timegm((2026, 11, 1, 9, 0, 0))}],
-                        tz="America/Chicago")["plan"]["bands"][0]  # Sun Nov 1 2026: the clocks go back at 02:00
-        if fall["w"] != 3000:
-            self.skipTest("this node has no time zone data for America/Chicago")
-        self.assertEqual((fall["w"], len(fall["clock"])), (3000, 26))
-        self.assertEqual(fall["clock"][:4], [0, 1, 1, 2], "the hour from 01:00 to 02:00 comes twice")
-        spring = cal_plan([{"key": "a", "t0": calendar.timegm((2026, 3, 8, 6, 30, 0)), "t1": calendar.timegm((2026, 3, 8, 9, 0, 0))}],
-                          tz="America/Chicago")["plan"]["bands"][0]  # Sun Mar 8 2026: the clocks go forward at 02:00
-        self.assertEqual((spring["w"], spring["clock"][:4]), (2760, [0, 1, 3, 4]))
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class ScopeTest(unittest.TestCase):
+    """The scope of the page (view.html sc*): day, week, month, year, a range, all. Run in node in America/Chicago, from local()'s clock."""
+    NOW = local(4, 14, 30, month=12)  # Fri 4 Dec 2026 14:30
+
+    def iso(self, ts):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+    def win(self, sc):
+        w = scope_js("scWin", sc, self.NOW)
+        return None if w is None else (self.iso(w["t0"]), self.iso(w["t1"]))
+
+    def sc(self, gran, at=None, **kw):
+        return dict({"gran": gran, "at": at, "from": None, "to": None}, **kw)
+
+    def setUp(self):
+        os.environ["TZ"] = "America/Chicago"
+        time.tzset()
+        self.addCleanup(lambda: (os.environ.pop("TZ", None), time.tzset()))
+
+    def test_each_grain_shows_the_unit_that_holds_now_or_the_unit_of_its_date(self):
+        self.assertEqual(self.win(self.sc("day")), ("2026-12-04 00:00", "2026-12-05 00:00"))
+        self.assertEqual(self.win(self.sc("week")), ("2026-11-30 00:00", "2026-12-07 00:00"), "a week begins on Monday")
+        self.assertEqual(self.win(self.sc("month")), ("2026-12-01 00:00", "2027-01-01 00:00"))
+        self.assertEqual(self.win(self.sc("year")), ("2026-01-01 00:00", "2027-01-01 00:00"))
+        self.assertIsNone(self.win(self.sc("all")))
+        self.assertEqual(self.win(self.sc("week", local(1, 12, month=11))), ("2026-10-26 00:00", "2026-11-02 00:00"))
+        self.assertEqual(self.win(self.sc("day", local(1, 12, month=11))), ("2026-11-01 00:00", "2026-11-02 00:00"),
+                         "the day of the clocks going back is a day: from midnight to midnight, 25 hours")
+
+    def test_back_and_forward_move_the_window_by_its_own_length(self):
+        step = lambda sc, n: self.win(scope_js("scStep", sc, n, self.NOW))
+        self.assertEqual(step(self.sc("day"), -1), ("2026-12-03 00:00", "2026-12-04 00:00"))
+        self.assertEqual(step(self.sc("week"), -1), ("2026-11-23 00:00", "2026-11-30 00:00"))
+        self.assertEqual(step(self.sc("week"), 1), ("2026-12-07 00:00", "2026-12-14 00:00"))
+        self.assertEqual(step(self.sc("month"), -1), ("2026-11-01 00:00", "2026-12-01 00:00"))
+        self.assertEqual(step(self.sc("month", local(31, month=1)), 1), ("2026-02-01 00:00", "2026-03-01 00:00"), "January 31 plus a month is February, not March")
+        self.assertEqual(step(self.sc("year"), -1), ("2025-01-01 00:00", "2026-01-01 00:00"))
+        rng = self.sc("range", None, **{"from": local(1, month=11), "to": local(8, month=11)})  # 8 days, the 8th included
+        self.assertEqual(self.win(scope_js("scStep", rng, 1, self.NOW)), ("2026-11-09 00:00", "2026-11-17 00:00"))
+        self.assertEqual(self.win(scope_js("scStep", rng, -1, self.NOW)), ("2026-10-24 00:00", "2026-11-01 00:00"))
+        self.assertEqual(scope_js("scStep", self.sc("all"), 1, self.NOW)["gran"], "all", "all has no other window")
+
+    def test_a_change_of_grain_keeps_the_place_in_time(self):
+        week = self.sc("week", local(24, month=11))
+        got = scope_js("scGran", week, "month", self.NOW)
+        self.assertEqual(self.win(got), ("2026-11-01 00:00", "2026-12-01 00:00"), "the month that holds the start of the week")
+        self.assertIsNone(self.win(scope_js("scGran", week, "all", self.NOW)))
+        self.assertEqual(self.win(scope_js("scGran", self.sc("all"), "week", self.NOW)), ("2026-11-30 00:00", "2026-12-07 00:00"), "from all: the unit that holds now")
+
+    def test_two_dates_make_a_range_the_same_date_a_day_and_a_bad_date_nothing(self):
+        r = scope_js("scRange", "2026-11-08", "2026-11-01")
+        self.assertEqual(self.win(r), ("2026-11-01 00:00", "2026-11-09 00:00"), "either way round; the last day is included")
+        self.assertEqual(scope_js("scRange", "2026-11-08", "2026-11-08")["gran"], "day")
+        self.assertEqual(self.win(scope_js("scRange", "2026-11-08", "")), ("2026-11-08 00:00", "2026-11-09 00:00"))
+        self.assertIsNone(scope_js("scRange", "", ""))
+        self.assertIsNone(scope_js("scRange", "2026-02-31", "nonsense"))
+
+    def test_a_scope_is_a_word_that_parses_back(self):
+        for sc in (self.sc("all"), self.sc("week"), self.sc("month", local(1, month=11)), self.sc("day", local(24, month=11)),
+                   self.sc("range", None, **{"from": local(1, month=11), "to": local(8, month=11)})):
+            word = scope_js("scText", sc)
+            back = scope_js("scParse", word)
+            self.assertEqual(scope_js("scText", back), word, word)
+        self.assertEqual(scope_js("scText", self.sc("week")), "week")
+        self.assertEqual(scope_js("scText", self.sc("day", local(24, month=11))), "day@2026-11-24")
+        for bad in ("", "weeks", "week@2026-13-01", "range@2026-11-01", "day@x", "all@2026-11-01x"):
+            self.assertIsNone(scope_js("scParse", bad), bad)
+
+    def test_a_session_is_in_the_scope_when_it_overlaps_it(self):
+        sc = self.sc("day", local(4, month=12))
+        has = lambda a, b: scope_js("scHas", sc, a, b, self.NOW)
+        self.assertTrue(has(local(4, 9, month=12), local(4, 10, month=12)))
+        self.assertTrue(has(local(3, 23, month=12), local(4, 1, month=12)), "over the midnight before")
+        self.assertTrue(has(local(4, 23, month=12), local(5, 2, month=12)), "over the midnight after")
+        self.assertFalse(has(local(3, 9, month=12), local(3, 10, month=12)))
+        self.assertFalse(has(local(5, 0, month=12), local(5, 3, month=12)), "the end of the day is not in it")
+        self.assertFalse(has(None, None), "a chat with no time is in no window")
+        self.assertTrue(scope_js("scHas", self.sc("all"), None, None, self.NOW))
+
+    def test_the_axis_marks_follow_the_span(self):
+        ticks = lambda t0, t1, room=12: scope_js("scTicks", t0, t1, room)
+        day = ticks(local(4), local(5))
+        self.assertEqual([t["label"] for t in day if t["major"]], ["Wed 4 Nov", "Thu 5 Nov"], "a midnight carries its date: the one that starts the window and the one that ends it")
+        self.assertTrue(all(t["label"].endswith(":00") or t["major"] for t in day))
+        self.assertLessEqual(len(day), 12 + 2)
+        week = ticks(local(30, month=11), local(7, month=12), 12)
+        self.assertEqual([t["label"] for t in week][:3], ["Mon 30 Nov", "1 Dec", "Wed 2"])
+        months = ticks(local(1, month=1), local(1, month=1) + 365 * 86400, 12)
+        self.assertEqual([t["label"] for t in months][:3], ["2026", "Feb", "Mar"])
+        years = ticks(local(1, month=1), local(1, month=1) + 6 * 365 * 86400, 12)
+        self.assertEqual(years[0]["label"], "2026")
+        self.assertEqual(scope_js("scTicks", local(1), local(1), 5), [])
+
+    def test_a_name_in_words(self):
+        name = lambda sc: scope_js("scName", sc, self.NOW)
+        self.assertEqual(name(self.sc("day")), "Fri 4 Dec 2026")
+        self.assertEqual(name(self.sc("week")), "Mon 30 Nov \u2013 Sun 6 Dec 2026")
+        self.assertEqual(name(self.sc("month")), "December 2026")
+        self.assertEqual(name(self.sc("year")), "2026")
+        self.assertEqual(name(self.sc("all")), "All dates")
+
+
+class ScopeApiTest(CalendarData):
+    """The time scope of the routes: calendar, graph, measures, ace and the evidence line take t0 and t1 (seconds, t1 excluded)."""
+
+    def test_the_calendar_lists_only_the_chats_that_ran_in_the_window_and_the_limit_counts_those(self):
+        v = self.open()
+        day = lambda d: {s["sid"] for s in v.calendar(t0=local(d), t1=local(d + 1))["sessions"]}
+        self.assertEqual(day(3), {"tea1", "tea2", "bike"})
+        self.assertEqual(day(4), {"bike", "walk"}, "the chat that ran over midnight is in both days")
+        self.assertEqual(day(5), {"lead", "help1", "help2", "cont"})
+        self.assertEqual(day(9), set())
+        ans = v.calendar(limit=2, t0=local(5), t1=local(6))
+        self.assertEqual((len(ans["sessions"]), ans["capped"], ans["total"]), (2, True, len(CAL_DAYS)))
+        self.assertEqual(v.calendar()["total"], len(CAL_DAYS))
+
+    def test_a_window_from_the_past_still_finds_its_chats_when_newer_ones_fill_the_limit(self):
+        v = self.open()
+        for i in range(5):
+            self.p.sync_turn("a late question %d about the kettle" % i, "a late answer %d" % i, session_id="late%d" % i)
+        old = v.calendar(limit=3, t0=local(3), t1=local(4))
+        self.assertEqual({s["sid"] for s in old["sessions"]}, {"tea1", "tea2", "bike"}, "chosen by date before the limit")
+
+    def test_a_half_scope_or_a_scope_that_ends_before_it_begins_is_an_error(self):
+        v = self.open()
+        for a, b in ((local(3), None), (None, local(3)), (local(4), local(3)), (local(3), local(3)), ("x", "y"), (float("nan"), 1)):
+            with self.assertRaises(ValueError, msg=(a, b)):
+                v.calendar(t0=a, t1=b)
+
+    def test_the_route_takes_the_window_and_answers_a_half_scope_with_400(self):
+        server = view.make_server(self.root, port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = "http://127.0.0.1:%d/api/" % server.server_address[1]
+        k = "k=" + view.token(self.root)
+
+        def get(path, **q):
+            try:
+                with urllib.request.urlopen(base + path + "?" + k + "".join("&%s=%s" % kv for kv in q.items())) as r:
+                    return r.status, json.load(r)
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code, None
+
+        status, d = get("calendar", t0=local(4), t1=local(5))
+        self.assertEqual((status, {s["sid"] for s in d["sessions"]}), (200, {"bike", "walk"}))
+        self.assertEqual(get("calendar", t0=local(4))[0], 400)
+        status, g = get("graph", t0=local(5), t1=local(6))
+        self.assertEqual((status, len(g["nodes"])), (200, 4), "the map lists the same chats")
+        self.assertEqual(get("graph", t0=local(9), t1=local(10))[1]["nodes"], [])
+        self.assertEqual(get("measures", t0=local(5))[0], 400)
+
+    def test_the_graph_with_a_window_lists_the_chats_of_the_window_and_a_root_is_not_cut(self):
+        v = self.open()
+        ids_ = lambda g: {n["session"] for n in g["nodes"]}
+        self.assertEqual(ids_(v.graph(t0=local(3), t1=local(4))), {"tea1", "tea2", "bike"})
+        self.assertEqual(len(v.graph()["nodes"]), len(CAL_DAYS))
+        root = self.sess["lead"]
+        self.assertEqual(v.graph(root=root, t0=local(3), t1=local(4))["root"], root)
+
+    def test_measures_of_a_window_have_its_chats_as_rows_and_its_hours_or_days_as_columns(self):
+        v = self.open()
+        whole = v.measures()
+        day = v.measures(t0=local(5), t1=local(6))
+        rows = lambda m: {r["sid"] for r in m["dims"]["family"] if r["kind"] == "sess"}
+        self.assertEqual(rows(day), {"lead", "help1", "help2", "cont"})
+        self.assertGreater(len(rows(whole)), len(rows(day)))
+        cols = day["dims"]["context"]
+        self.assertEqual(len(cols), 24, "a day of 24 hours: one column an hour, whatever the data")
+        self.assertEqual((cols[0]["t0"], cols[-1]["t1"]), (local(5), local(6)))
+        month = v.measures(t0=local(1), t1=local(31))
+        self.assertEqual(len(month["dims"]["context"]), 30, "30 days: a column a day")
+
+    def test_measures_of_one_chat_ignore_the_scope(self):
+        v = self.open()
+        one = v.measures(unit="turn", sid="walk", t0=local(20), t1=local(21))
+        self.assertTrue(one["dims"]["context"], "the turns of the chat, in or out of the dates")
+
+    def test_ace_counts_only_the_requests_of_the_window(self):
+        v = self.open()
+        self.assertEqual(v.ace(t0=local(1), t1=local(2))["points"], [])
+        with self.assertRaises(ValueError):
+            v.ace(t0=local(1))
+
+    def test_the_evidence_line_names_the_window(self):
+        v = self.open()
+        self.assertNotIn("window", v.evidence()["json"])
+        ev = v.evidence(t0=local(4), t1=local(5))
+        self.assertEqual(ev["json"]["window"], ["2026-11-04T00:00:00", "2026-11-05T00:00:00"])
+        self.assertIn('"window"', ev["text"])
 
 
 class CalendarPageTest(unittest.TestCase):
-    """breadcrumbs/view.html: the calendar layout. The rest of the page is the Measures test's and the layouts' own."""
+    """breadcrumbs/view.html: the calendar layout and the scope of the page. The rest of the page is the Measures test's and the layouts' own."""
 
     @classmethod
     def setUpClass(cls):
         with open(view.PAGE, encoding="utf-8") as f:
             cls.page = f.read()
-        cls.cal = cls.page.split("// -- the calendar layout: a day planner")[1].split("// -- the camera and the zoom stack")[0]
+        cls.cal = cls.page.split("// -- the calendar layout: a continuous day planner")[1].split("// -- the camera and the zoom stack")[0]
 
-    def test_the_layout_has_a_button_and_a_hash_like_the_others(self):
+    def test_the_layout_has_a_button_and_a_hash_like_the_others_and_comes_first(self):
         layouts = re.search(r"const LAYOUT = \{(.*?)\n\};", self.page, re.S).group(1)
-        self.assertEqual(re.findall(r"^  (\w+): \[", layouts, re.M), ["grid", "treemap", "tree", "radial", "force", "calendar"])
+        self.assertEqual(re.findall(r"^  (\w+): \[", layouts, re.M), ["calendar", "grid", "treemap", "tree", "radial", "force"], "the calendar is first in the order")
         self.assertIn('calendar: ["Calendar", ', layouts)
-        self.assertIn('HASH.get("layout") || ARG.get("layout")', self.page)  # #layout=calendar goes through setLayout, which takes any key of LAYOUT
+        self.assertIn('HASH.get("layout") || ARG.get("layout")', self.page)
         self.assertIn('layout = k in LAYOUT ? k : "grid"', self.page)
+
+    def test_the_dates_button_is_the_first_of_the_arrangements_and_one_popup_serves_it_and_a_double_click(self):
+        self.assertIn('$("lay").prepend(b);', self.page, "before the layouts")
+        self.assertIn("b.onclick = () => scopeOpen();", self.page)
+        self.assertEqual(len(re.findall(r"scopeOpen\(true, calAxis\(\)\.tAt\(e\.clientX\)\)", self.page)), 1, "a double-click on the calendar opens it at the date under the pointer")
+        self.assertIn('cv.addEventListener("dblclick"', self.page)
+        dbl = self.page.split('cv.addEventListener("dblclick"')[1].split("});")[0]
+        self.assertIn("at(e.clientX, e.clientY)", dbl, "a double-click on a box is not the popup")
+        for grain in ("day", "week", "month", "year", "all"):
+            self.assertIn('["%s", ' % grain, self.page.split("const grains = ")[1].split(";")[0])
+        self.assertIn('type="date" id="scope-from"', self.page)
+        self.assertIn('type="date" id="scope-to"', self.page)
+        self.assertIn('id="scopeback"', self.page)
+        self.assertIn('id="scopefwd"', self.page)
+
+    def test_the_scope_is_marked_on_context_size_and_measures_too(self):
+        for label in ("Context", "Size", "Measures"):
+            self.assertRegex(self.page, r"</svg>%s<small class=\"scn\"></small></label>" % label)
+        self.assertIn('for (const t of document.querySelectorAll(".scn"))', self.page)
+
+    def test_every_route_that_reads_by_time_gets_the_dates_from_one_place(self):
+        api = self.page.split("function api(path, q = {}) {")[1].split("\n}\n")[0]
+        self.assertIn("p.t0 = w.t0; p.t1 = w.t1;", api)
+        scoped = self.page.split("const scoped = (path, q) =>")[1].split(";\n")[0]
+        for route in ('"graph"', '"calendar"', '"ace"', '"qr"', '"measures"'):
+            self.assertIn(route, scoped)
+        self.assertEqual(len(re.findall(r"\bp\.t0 = ", self.page)), 1, "only api() writes the dates of a request")
+        self.assertIn('(path === "measures" && (!q.unit || q.unit === "time"))', scoped, "one chat is not cut by the dates")
+        self.assertIn('path === "graph" ? !q.root', scoped, "the parts of a crumb are not cut by the dates")
+
+    def test_a_change_of_scope_drops_what_was_drawn_and_an_answer_that_is_late(self):
+        refresh = self.page.split("function scopeRefresh() {")[1].split("\n}\n")[0]
+        for word in ("nodes.clear()", "GRAPH.state = \"idle\"", "CAL.state = \"idle\"", "trk()", "context()", "meaLoad()", "load()"):
+            self.assertIn(word, refresh)
+        self.assertIn("if (seq !== SCOPE_SEQ) return;", self.cal)
+        self.assertIn("if (seq !== SCOPE_SEQ) return;", self.page.split("function loadGraph() {")[1].split("async function reveal(")[0])
+
+    def test_the_address_follows_the_scope_with_no_new_entry_and_it_is_read_at_the_start(self):
+        keep = self.page.split("function scopeKeep() {")[1].split("\n}\n")[0]
+        self.assertIn("history.replaceState(", keep)
+        self.assertNotIn("pushState", self.page)
+        self.assertIn('HASH.get("scope") || ARG.get("scope")', self.page.split("function scopeInit() {")[1].split("\n}\n")[0])
+        self.assertNotIn('localStorage.setItem("breadcrumbs.scope', self.page, "a scope that is stored would hide chats on the next visit")
 
     def test_the_calendar_asks_for_its_times_from_one_route_and_never_reads_a_crumb_tree(self):
         mine = self.cal + self.page.split("// -- the calendar: drawing")[1].split("function draw(t)")[0]
-        self.assertEqual(set(re.findall(r'api\("([\w/]+)"', mine)), {"calendar"})  # not /api/measures/labels either: the cue words of a chat cost a read of its text
+        self.assertEqual(set(re.findall(r'api\("([\w/]+)"', mine)), {"calendar"})
         self.assertNotIn("cueLabel", self.page)
         for word in ("crumb(", "doc(", "parts(", "buildDoc"):
             self.assertNotIn(word, self.cal, word)
         self.assertNotRegex(mine, r"https?://", "no outside address")
 
     def test_the_drawing_reads_no_plan_while_the_times_are_on_their_way(self):
-        # the grid stands in until /api/calendar answers: CAL.plan is null, and a draw that read it would throw in every frame
         for name in ("calUnder", "calOver"):
             body = self.page.split("function %s() {" % name)[1].split("\n}\n")[0]
             self.assertIn("if (!CAL.plan) return;", body, name)
-        self.assertIn("if (!P || !pcs || !pcs.length)", self.page.split("function drawCal(n, t) {")[1].split("\n}\n")[0])
+        self.assertIn("if (!P) return n.quick ? undefined : drawNode(n, t, 0);", self.page.split("function drawCal(n, t) {")[1].split("\n}\n")[0])
         self.assertIn('if (layout === "calendar") calUnder();', self.page)
         self.assertIn('if (layout === "calendar") calOver();', self.page)
 
-    def test_a_head_that_stuck_to_the_top_is_drawn_over_the_blocks_on_a_strip(self):
-        heads = self.page.split("function calHeads(over) {")[1].split("\n}\n")[0]
-        self.assertIn("if ((!b.empty && mid < top + fs) !== over) return;", heads)  # each head is drawn once: under the blocks, or over them when it stuck
-        self.assertIn('if (over) { g.fillStyle = rgba(css("bg"), 0.92); g.fillRect(', heads)
-        self.assertIn("calHeads(false);", self.page.split("function calUnder() {")[1].split("\n}\n")[0])
-        self.assertIn("calHeads(true);", self.page.split("function calOver() {")[1].split("\n}\n")[0])
+    def test_the_axis_strip_is_drawn_over_the_blocks_and_the_line_of_now_is_marked(self):
+        over = self.page.split("function calOver() {")[1].split("\n}\n")[0]
+        self.assertIn("g.fillRect(0, A.top, A.right, CALHEAD);", over)
+        self.assertIn("scTicks(", self.page.split("function calAxis() {")[1].split("\n}\n")[0])
+        self.assertIn("now = Date.now() / 1000", self.page.split("function calUnder() {")[1].split("\n}\n")[0])
+
+    def test_the_map_starts_under_the_scope_row(self):
+        self.assertIn("let TOP = 102;", self.page)
+        self.assertIn("TOP = on ? 132 : 102;", self.page)
+        self.assertRegex(self.page, r"#scopebar\{position:fixed;top:72px;")
+        self.assertIn("#side{position:fixed;top:var(--top,102px);", self.page)
+        self.assertIn("#mea{position:fixed;top:var(--top,102px);", self.page)
 
     def test_a_page_that_starts_in_the_calendar_does_not_ask_for_the_graph_and_the_graph_fills_the_quick_boxes_in(self):
         load = self.page.split("function load() {")[1].split("async function reveal(")[0]
@@ -2056,13 +2265,19 @@ class CalendarPageTest(unittest.TestCase):
         self.assertIn("else if (GRAPH.started) loadGraph();", self.page.split("function arrange() {")[0], "a layout that needs the cue words asks for the graph")
         self.assertIn("const open = Math.min(pw, ph) >= OPEN && (!n.quick ||", self.page, "a box with no token count never picks a text level")
 
+    def test_the_page_that_chose_its_own_scope_moves_to_the_newest_chat_when_it_is_empty_and_a_chosen_scope_never_moves(self):
+        load = self.page.split("function calLoad() {")[1].split("function calLoaded(")[0]
+        self.assertIn("SCOPE && SCOPE.auto && SCOPE.gran !== \"all\"", load)
+        self.assertIn('api("calendar", {limit: 1, noscope: 1})', load)
+        self.assertIn("{user: true, auto: false}", self.page.split("function scopeSet(")[1].split("\n}\n")[0], "a choice is never moved")
+
     def test_the_camera_and_the_other_layouts_keep_their_code(self):
         self.assertEqual(self.page.count("function damp("), 1)
         self.assertEqual(self.page.count("function spring("), 1)
         self.assertEqual(self.page.count("function camStep("), 1)
         self.assertEqual(self.page.count("const MOVE = {"), 1)
         arrange = self.page.split("function arrange() {")[1].split("\nfunction place(")[0]
-        for line in ('if (layout === "force" || !roots.length) return;', 'else if (layout === "treemap") {',
+        for line in ('if (layout === "force") return;', 'else if (layout === "treemap") {',
                      "} else pack(forest().map(t => (layout === \"tree\" ? treeAt : ringsAt)(t, c)), aspect);"):
             self.assertIn(line, arrange)
         self.assertEqual(arrange.count("calArrange()"), 1, "the calendar has one clause in arrange(); the other layouts do not know it")
