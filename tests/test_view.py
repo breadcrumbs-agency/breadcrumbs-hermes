@@ -2176,19 +2176,20 @@ class CalendarPageTest(unittest.TestCase):
     def setUpClass(cls):
         with open(view.PAGE, encoding="utf-8") as f:
             cls.page = f.read()
-        cls.cal = cls.page.split("// -- the calendar layout: a continuous day planner")[1].split("// -- the camera and the zoom stack")[0]
+        cls.cal = cls.page.split("// -- the calendar layout: a day planner")[1].split("// -- the camera and the zoom stack")[0]
 
     def test_the_layout_has_a_button_and_a_hash_like_the_others_and_comes_first(self):
         layouts = re.search(r"const LAYOUT = \{(.*?)\n\};", self.page, re.S).group(1)
         self.assertEqual(re.findall(r"^  (\w+): \[", layouts, re.M), ["calendar", "grid", "treemap", "tree", "radial", "force"], "the calendar is first in the order")
         self.assertIn('calendar: ["Calendar", ', layouts)
         self.assertIn('HASH.get("layout") || ARG.get("layout")', self.page)
-        self.assertIn('layout = k in LAYOUT ? k : "grid"', self.page)
+        self.assertIn('layout = Object.hasOwn(LAYOUT, k) ? k : "calendar"', self.page)
+        self.assertIn('localStorage.getItem("breadcrumbs.layout") || "calendar"', self.page)
 
     def test_the_dates_button_is_the_first_of_the_arrangements_and_one_popup_serves_it_and_a_double_click(self):
         self.assertIn('$("lay").prepend(b);', self.page, "before the layouts")
         self.assertIn("b.onclick = () => scopeOpen();", self.page)
-        self.assertEqual(len(re.findall(r"scopeOpen\(true, calAxis\(\)\.tAt\(e\.clientX\)\)", self.page)), 1, "a double-click on the calendar opens it at the date under the pointer")
+        self.assertEqual(self.page.count("scopeOpen(true, calPointer(e.clientX, e.clientY))"), 1, "a double-click on the calendar opens it at the date under the pointer")
         self.assertIn('cv.addEventListener("dblclick"', self.page)
         dbl = self.page.split('cv.addEventListener("dblclick"')[1].split("});")[0]
         self.assertIn("at(e.clientX, e.clientY)", dbl, "a double-click on a box is not the popup")
