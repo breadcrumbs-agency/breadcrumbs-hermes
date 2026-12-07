@@ -131,8 +131,11 @@ class Ace(Engine, ContextEngine):
         usage = usage or {}
         self.counted(int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0),
                      int(usage.get("total_tokens") or 0))
+        if "cache_read_tokens" in usage or "cache_write_tokens" in usage:  # Hermes's canonical buckets (newer hosts)
+            self.cached(usage.get("input_tokens"), usage.get("cache_read_tokens"), usage.get("cache_write_tokens"))
 
     def update_model(self, model, context_length, base_url="", api_key="", provider="", api_mode=""):
+        self.provider = str(provider or "")  # whose cache rules the usage is read by (cache_rules.rules_for)
         self.use_model(model, context_window(str(model or ""), context_length))
         if ContextEngine is not object:  # Hermes's own fields of the window (its thresholds per model)
             super().update_model(model, self.context_length, base_url, api_key, provider, api_mode)
