@@ -231,7 +231,7 @@ def old_stores(home):
 
 
 ADVICE = ("breadcrumbs: %d store(s) of this profile hold copies of state.db's texts (a release before 0.6.0). "
-          "Convert them once, with Hermes stopped: python -m breadcrumbs convert-hermes %s")
+          "They are converted when the session closes. For offline conversion of %s, see the plugin README.")
 
 
 def convert(roots, db_path):

@@ -180,14 +180,14 @@ NEIGHBOR = dials.env_value("neighbor")
 CUT, NOTE = "[cut: %s; this turn's memory budget of %d B has %d B left. The next user turn gets a new budget.]\n", 160
 
 
-def _spawn(target, name):
-    """An unstarted daemon thread. Inside Hermes it comes from spawn_context_thread, so it keeps
+def _spawn(target, name, *, daemon=True):
+    """An unstarted thread. Inside Hermes it comes from spawn_context_thread, so it keeps
     the profile's contextvars (a bare thread starts with an empty context)."""
     try:
         from agent.memory_provider import spawn_context_thread
     except ImportError:
-        return threading.Thread(target=target, name=name, daemon=True)
-    return spawn_context_thread(target, name=name)
+        return threading.Thread(target=target, name=name, daemon=daemon)
+    return spawn_context_thread(target, name=name, daemon=daemon)
 
 
 def _context_bytes(messages):
@@ -242,6 +242,9 @@ class BreadcrumbsProvider(MemoryProvider):
         self.summarizer = None  # a small local model (see summarize.py); None = no summaries
         self.trail = Trail()  # the crumbs the model opened in this session (a zoom stack, see view.py)
         self._jobs, self._worker, self._queued, self._stop = None, None, set(), False
+        self._convert_thread = None  # the conversion of old stores at close (see _convert_at_close)
+        self._convert_done = threading.Event()  # set when it ends
+        self._convert_said = ""  # what the close told of the conversion (a line in provider.log)
         self.slot = None  # the memory provider on top of this one: each call goes THRU (see slot.py)
         self._slot_tried = False  # the slot was looked up (before initialize when Hermes lists the tools first)
         self._setup = None  # the slot for setup and for its reason, loaded (not started) when it does not run
@@ -291,6 +294,7 @@ class BreadcrumbsProvider(MemoryProvider):
         self.session_id = session_id or ""
         self.trail = Trail(session=self.session_id)
         self.writable = kwargs.get("agent_context") in (None, "", "primary")
+        self._agent_context = kwargs.get("agent_context")
         if self.writable and kwargs.get("platform") in workdir.TERMINAL_SURFACES and not novis.blocked(self._home, session_id, None):
             workdir.start_viz(workdir.viz_store(self.home_root, self.scope_info), before=lambda: workdir.import_history(self._home, self))  # the explorer at the start of a terminal chat
         self.summarizer = default_runner() if self.writable else None
@@ -1030,6 +1034,8 @@ class BreadcrumbsProvider(MemoryProvider):
                 self._queue_summaries(closed_spans(self.store, sess) + [sess])
         if self.writable:
             self._import_state()
+        # Do not convert here: the store of this session is still open, and the conversion would fail on it.
+        # shutdown() runs it after the store is closed.
 
     def _import_state(self):
         """Import this profile's state.db into the profile's base store: the store the viewer reads, so every session
@@ -1200,3 +1206,64 @@ class BreadcrumbsProvider(MemoryProvider):
                 self.index.close()
                 self.store.close()
                 self.store = None
+        self._convert_at_close()  # once, in the background, after this session's own store is closed
+
+    # -- the conversion of old stores at close ---------------------------------
+    def _old_stores(self):
+        """The breadcrumbs folders of this profile whose store a release before 0.6.0 wrote, when this instance may
+        convert them: none for a subagent or a cron run (their agent_context is not primary)."""
+        if getattr(self, "_home", "") == "" or self._agent_context not in (None, "", "primary"):
+            return []
+        from .hermes_ingest import old_stores
+        return old_stores(self._home)
+
+    def _convert_at_close(self):
+        """A one-time background task at close: convert the old stores of the profile, once each, after this
+        instance has closed its own store (shutdown runs this after that, so the store of this chat is converted
+        too). It runs in the background, never blocks the close, and never raises.
+
+        An old store is converted under an exclusive lock on its "open" file, so a conversion that finds another
+        instance or viewer on a store fails at once (StoreBusy) instead of waiting: that holder converts it when
+        it closes, and if it never does, the next session's close tries again. The stores that were busy are told
+        in _convert_said, not dropped silently."""
+        if self._convert_thread is not None or not self._old_stores():
+            return None
+        self._convert_done.clear()
+        self._convert_thread = _spawn(self._convert_old_stores, "breadcrumbs-convert", daemon=False)
+        self._convert_thread.start()
+        return self._convert_thread
+
+    def _convert_old_stores(self):
+        from breadcrumbs.store import StoreBusy
+        from .hermes_ingest import convert, old_stores
+        done, busy, failed = [], [], []
+        self._convert_said = ""
+        try:
+            for root in old_stores(self._home):
+                try:
+                    convert([root], os.path.join(self._home, "state.db"))
+                    done.append(root)
+                except StoreBusy:
+                    busy.append(root)  # open elsewhere: it converts at its own close, or a later session does
+                except Exception as e:  # one store never stops the others
+                    failed.append(root)
+                    self._log("convert %s failed: %r" % (root, e), self.home_root)
+        finally:
+            said = []
+            if done:
+                said.append("breadcrumbs: converted %d old store(s) of this profile" % len(done))
+            if busy:
+                said.append("%d store(s) were open elsewhere and were left: the instance that holds them converts "
+                            "them when it closes, and the next session retries" % len(busy))
+            if failed:
+                said.append("%d store(s) failed and were left: see provider.log" % len(failed))
+            self._convert_said = "; ".join(said)
+            if self._convert_said:
+                self._log(self._convert_said, self.home_root)
+            self._convert_done.set()
+
+    def _background(self, target, name):
+        """Run target on a daemon thread of this process (the profile's contextvars kept inside Hermes)."""
+        thread = _spawn(target, name)
+        thread.start()
+        return thread

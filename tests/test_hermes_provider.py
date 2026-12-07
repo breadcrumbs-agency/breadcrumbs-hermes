@@ -329,6 +329,8 @@ class AdviceTest(unittest.TestCase):
                 self.assertIsNotNone(p.store.find(b"copied text\n"))  # nothing converted at the start
             finally:
                 p.shutdown()
+                if p._convert_thread is not None:  # the background conversion at close must end before tmp goes
+                    p._convert_thread.join(30)
 
 
 if __name__ == "__main__":

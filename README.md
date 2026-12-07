@@ -605,9 +605,22 @@ Each signal is a file (`ace.log`, `scope.json`) or a crumb (`rcpt`, `sum`) that 
   injected context), each as Hermes masked it. A receipt and a fold keep ids and levels, no text.
 - A store from a release before 0.6.0 holds copies (a store without the file `format`). It opens as it is, and
   breadcrumbs advises its conversion: in `provider.log`, in `/scope`, and once on the first turn of a chat.
-  `python -m breadcrumbs convert-hermes PROFILE`, with Hermes stopped, drops the copies of the texts that
-  `state.db` holds, and their words in `index.db`, once for each store of that profile. Every id and every crumb
-  stay. It refuses a store that is open anywhere.
+  A session converts the profile's old stores when it closes: after its own store is closed, in the background,
+  one store at a time, and it reports what it converted, or could not, in `provider.log`. A store that another
+  instance or viewer holds open fails at once, and is left to that holder's close, or to the next session.
+  On CLI exit, the process stays alive until conversion finishes. For manual conversion, stop Hermes and its
+  viewers first. Use the Hermes environment’s Python executable (the `venv/bin/python` for that install), not
+  your system Python. Put the installed plugin bundle, its `lib`, and the Hermes source checkout on the import
+  path so the CLI can load both the plugin and Hermes’s own redactor. For a shared install on macOS/Linux:
+
+  ```sh
+  bundle="$HOME/.hermes/plugins/breadcrumbs"
+  PYTHONPATH="$bundle:$bundle/lib:$HOME/.hermes/hermes-agent" \
+    /absolute/path/to/hermes/venv/bin/python -m breadcrumbs convert-hermes PROFILE
+  ```
+
+  This drops copies of text backed by `state.db` and their words in `index.db`; every id and crumb stays.
+  The converter refuses a store that is open elsewhere.
 - By default, breadcrumbs makes no network calls. It reads no credential files. It sends no telemetry. A
   slotted provider (see the slot) works as it did before, with its own network calls.
 - It replaces no class and no function of Hermes.
